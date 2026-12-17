@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run test suite
+        env:
+          # Provide placeholder readable files so settings validation succeeds
+          # before and after lazy-init/config hardening lands.
+          CA_PRIVATE_KEY_FILE: README.md
+          HOST_PRIVATE_KEY_FILE: README.md
+        run: uv run python -m unittest discover -v -p "test_*.py"
+
+      - name: Audit dependencies for known vulnerabilities
+        # Non-blocking until upstream dependency pins are updated in lockfile.
+        continue-on-error: true
+        run: |
+          uv export --frozen --no-emit-project --no-dev -q -o "${RUNNER_TEMP}/requirements.txt"
+          uvx pip-audit -r "${RUNNER_TEMP}/requirements.txt" --disable-pip
