@@ -25,14 +25,26 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # Then, use a final image without uv
 FROM debian:bookworm-slim
 
+# Create a dedicated non-root user and group
+RUN groupadd --gid 10001 app \
+    && useradd --uid 10001 --gid app --no-create-home --home-dir /app --shell /usr/sbin/nologin app
+
 # Copy the Python version
-COPY --from=builder --chown=python:python /python /python
+COPY --from=builder --chown=app:app /python /python
 
 # Copy the application from the builder
-COPY --from=builder --chown=app:app /app /
+COPY --from=builder --chown=app:app /app /app
+
+WORKDIR /app
 
 # Place executables in the environment at the front of the path
 ENV PATH="/app/.venv/bin:$PATH"
 
-# Run the FastAPI application by default
-CMD ["/.venv/bin/python3", "main.py"]
+USER app
+
+EXPOSE 2222
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/app/.venv/bin/python3", "-c", "import socket; s = socket.create_connection(('127.0.0.1', 2222), timeout=3); s.close()"]
+
+CMD ["/app/.venv/bin/python3", "main.py"]

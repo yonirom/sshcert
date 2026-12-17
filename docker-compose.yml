@@ -1,13 +1,22 @@
-version: "3"
-
 services:
   sshcert:
     container_name: sshcert
     image: ghcr.io/yonirom/sshcert:latest
+    ports:
+      - "2222:2222"
     environment:
-
+      - CONFIG_FILE=/config/config.yaml
+      - CA_PRIVATE_KEY_FILE=/keys/ca
+      - HOST_PRIVATE_KEY_FILE=/keys/hostfile
     volumes:
-      - ./.env:/.env
-      - ./keys:/keys/
-      - ./config:/config/
+      - ./.env:/app/.env:ro
+      - ./keys:/keys:ro
+      - ./config:/config
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     restart: unless-stopped
