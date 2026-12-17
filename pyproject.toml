@@ -1,20 +1,22 @@
 [project]
-name = "signer"
+name = "sshcert"
 version = "0.1.0"
-description = "Add your description here"
+description = "SSH server that signs temporary SSH certificates for authorized users and loads them into ssh-agent"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "pyyaml>=6.0.2",
-    "sshkey-tools>=0.11.3",
     "click>=8.1.7",
     "asyncssh>=2.14.2",
     "fido2>=2.0.0",
-    "pytimeparse>=1.1.8",
     "watchfiles>=1.1.0",
     "pydantic-settings>=2.11.0",
     "pydantic>=2.12.5",
 ]
+
+[project.scripts]
+sshcert = "main:main"
+sshcert-cli = "cli:cli"
 
 [dependency-groups]
 dev = [

@@ -1,0 +1,34 @@
+# Example configuration for sshcert.
+# Copy this file to config.yaml and customize it for your environment.
+# Use `uv run python cli.py create <username> --password-stdin` to generate
+# real password hashes instead of editing hashes by hand.
+
+default:
+  extensions:
+    - permit-pty
+    - permit-X11-forwarding
+    - permit-agent-forwarding
+    - permit-port-forwarding
+    - permit-user-rc
+  valid_for: 1d
+
+users:
+  alice:
+    extensions:
+      - permit-agent-forwarding
+      - permit-port-forwarding
+    principals:
+      - alice
+      - developer
+    publickey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExamplePlaceholderKeyForAlice000000000000 alice@example.com"
+    valid_for: 2d
+
+  bob:
+    extensions:
+      - permit-pty
+      - permit-port-forwarding
+    # Generate a password hash via: uv run python cli.py create bob --password-stdin
+    password: "<replace-with-hash-generated-by-cli>"
+    principals:
+      - bob
+    valid_for: 1d
