@@ -49,32 +49,32 @@ default:
   valid_for: 1d
 users:
   john_doe:
-    password: "gIuazvsABAj4u8bllnzq2o5FiwGJlpUDQbIqXbJmYxATQMMs0BeQZfMOzvLItB7rMbmQuIngOIfJA4Yx++lHO/BIaQ0yi41Ohi42h2B6ksk="
+    password: "<generated-scrypt-password-hash>"
     principals:
     - john_doe
     - developer
-    publickey: "ssh-rsa AAAAB3NzaC1yc2E..."
+    publickey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI<placeholder-public-key> john@example.com"
   jane_smith:
     principals:
     - jane_smith
     - admin
-    publickey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
+    publickey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI<placeholder-public-key> jane@example.com"
     valid_for: 7d
 ```
 
 ## CLI Management (`cli.py`)
 
-A command-line interface, `cli.py`, is provided to easily manage the users in the `config.yaml` file.
+A command-line interface, `cli.py`, is provided to manage users and inspect the `config.yaml` file.
 
 ### General Usage
 
-The script takes a command (`create`, `update`, `delete`) followed by the username and relevant options.
+The script takes a command (`create`, `update`, `delete`, `show`) followed by its arguments and options:
 
 ```bash
 python cli.py [OPTIONS] COMMAND [ARGS]...
 ```
 
-You can specify a different configuration file using the `--config-file` option:
+You can specify a different configuration file using the `--config-file` option (or the `CONFIG_FILE` environment variable, defaulting to `config.yaml`):
 
 ```bash
 python cli.py --config-file /path/to/your/config.yaml create ...
@@ -91,21 +91,23 @@ python cli.py create <username> [OPTIONS]
 ```
 
 **Options:**
-- `--password`: Set the user's password.
-- `--password-stdin`: Read the password from stdin.
-- `--publickey`: Provide the public key as a string.
-- `--publickey-file`: Path to the file containing the public key.
-- `--principals`: Comma-separated list of principals.
-- `--extensions`: Comma-separated list of extensions.
-- `--valid-for`: Set the validity period (e.g., `30d`).
+- `--password-stdin`: Read the password from stdin. When stdin is a pipe or file, the password is read non-interactively (trailing newline stripped); when attached to a TTY, an interactive hidden prompt with confirmation is shown.
+- `--password`: Set the user's password directly on the command line *(deprecated)*.
+- `--publickey`: Provide the SSH public key as a string (validated before saving).
+- `--publickey-file`: Path to the file containing the SSH public key (validated before saving).
+- `--principals`: Comma-separated list of principals (whitespace is trimmed and empty entries are ignored).
+- `--extensions`: Comma-separated list of extensions (whitespace is trimmed and empty entries are ignored).
+- `--valid-for`: Certificate validity duration using `asyncssh` duration syntax (e.g., `8h`, `1d`, `7d`). Always include a unit; bare numbers are interpreted as seconds.
 
-**Example:**
+> **Security Note:** Avoid passing `--password` directly on the command line, as it can be exposed in shell history and process listings (`ps`). Use `--password-stdin` instead.
+
+**Examples:**
 ```bash
-# Create a user with a password prompt and a public key from a file
-python cli.py create new_user --password-stdin --publickey-file ~/.ssh/id_ed25519.pub --principals new_user,dev
+# Create a user interactively prompting for a password and loading a public key from a file
+python cli.py create new_user --password-stdin --publickey-file ~/.ssh/id_ed25519.pub --principals new_user,dev --valid-for 8h
 
-# Create a user with a password provided directly
-python cli.py create another_user --password "securepassword123"
+# Create a user non-interactively by piping a password via stdin
+printf '%s\n' "$USER_PASSWORD" | python cli.py create another_user --password-stdin --valid-for 1d
 ```
 
 #### Update a User
@@ -118,21 +120,53 @@ python cli.py update <username> [OPTIONS]
 
 The options are the same as the `create` command. Any option provided will overwrite the existing value for that user.
 
-**Example:**
+**Examples:**
 ```bash
-# Update the principals for user 'new_user'
-python cli.py update new_user --principals new_user,dev,sudo
+# Update the principals and validity duration for user 'new_user'
+python cli.py update new_user --principals new_user,dev,sudo --valid-for 12h
+
+# Rotate a user's password via stdin
+python cli.py update new_user --password-stdin
 ```
 
-#### Delete a User
+#### Delete a User or Specific User Fields
 
-To remove a user from the configuration:
+To remove an entire user from the configuration (prompts for confirmation unless `-y` / `--yes` is provided):
 
 ```bash
-python cli.py delete <username>
+python cli.py delete <username> [--yes|-y]
 ```
 
-**Example:**
+To clear only specific fields on a user without deleting the user entry, pass one or more field flags:
+- `--password`: Remove the user's password.
+- `--publickey`: Remove the user's public key.
+- `--principals`: Clear the user's principals override (reverts to `default`).
+- `--extensions`: Clear the user's extensions override (reverts to `default`).
+- `--valid-for`: Clear the user's validity duration override (reverts to `default`).
+
+**Examples:**
 ```bash
+# Delete an entire user (interactive confirmation)
 python cli.py delete another_user
+
+# Delete an entire user without prompting
+python cli.py delete another_user --yes
+
+# Clear only the password and extensions override for 'new_user'
+python cli.py delete new_user --password --extensions
+```
+
+#### Show Configuration
+
+Inspect the configuration using the `show` command group. Password hashes are always redacted as `<redacted>` in `show` output.
+
+- `show all`: Display the entire configuration (defaults and all users).
+- `show defaults`: Display the `default` section.
+- `show user <username>`: Display the effective configuration (merged with defaults) for a specific user.
+
+**Examples:**
+```bash
+python cli.py show all
+python cli.py show defaults
+python cli.py show user new_user
 ```
