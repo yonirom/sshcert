@@ -1,172 +1,380 @@
-# SSH Certificate Signer
+# sshcert
 
-This project provides an SSH server that signs SSH certificates for authorized users. It is designed to issue temporary, signed certificates to users after they authenticate, which can then be used to access other SSH servers that trust the Certificate Authority (CA).
+**sshcert** is a lightweight SSH Certificate Authority (CA) signing server written in Python with [`asyncssh`](https://asyncssh.readthedocs.io/). Authenticate to `sshcert` over SSH with agent forwarding enabled, and it mints an ephemeral `ed25519` keypair, signs a short-lived OpenSSH user certificate with your CA key, injects it directly into your local `ssh-agent`, and disconnects.
 
-## Overview
+## Why SSH Certificates?
 
-The server, implemented using `asyncssh` in Python, listens for SSH connections. When a user connects, the server authenticates them based on credentials stored in a `config.yaml` file. Authentication can be done via public key or password.
+Managing static SSH keys across a fleet of servers does not scale cleanly:
 
-Upon successful authentication, the server generates a new SSH key pair, signs the public key with a central Certificate Authority (CA) private key, and adds the signed certificate to the user's `ssh-agent`. This allows the user to seamlessly access other resources without managing multiple static keys.
+- **No `authorized_keys` sprawl**: Target servers only need to trust a single CA public key (`TrustedUserCAKeys`). Adding, modifying, or offboarding users happens in one place.
+- **Short-lived credentials by default**: Certificates expire automatically (e.g., after `8h` or `1d`), limiting the blast radius of a compromised laptop or session without manual key rotation.
+- **Zero client-side key juggling**: Ephemeral keys and signed certificates live only in memory inside your local `ssh-agent` and are replaced automatically on every renewal.
+- **Fine-grained access control**: Each certificate encodes allowed Unix usernames (`principals`) and OpenSSH session capabilities (`extensions`).
 
-The server also monitors the `config.yaml` file for changes and automatically reloads it, allowing for dynamic user management without restarting the service.
+---
 
-## Configuration (`config.yaml`)
+## How It Works
 
-The server's behavior is controlled by a central `config.yaml` file. This file defines default settings and a list of users with their specific permissions.
+```mermaid
+sequenceDiagram
+    actor User
+    participant Agent as Local ssh-agent
+    participant Signer as sshcert Server
+    participant Target as Target SSH Server
 
-### Structure
+    User->>Signer: ssh -A user@sshcert -p 2222
+    Signer-->>User: Pre-auth banner
+    User->>Signer: Authenticate (public key or password)
+    Signer->>Signer: Generate ephemeral ed25519 keypair
+    Signer->>Signer: Sign user cert with CA private key<br/>(principals, extensions, valid_for)
+    Signer->>Agent: Query keys via forwarded agent
+    Signer->>Agent: Evict previous key matching installation_id
+    Signer->>Agent: Inject new ephemeral key + signed cert
+    Signer-->>User: Post-auth banner & disconnect
+    User->>Target: ssh target-host
+    Target->>Agent: Verify certificate against TrustedUserCAKeys
+    Target-->>User: Access granted
+```
 
-The configuration is split into two main sections: `default` and `users`.
+1. **Connect with agent forwarding**: The user connects to `sshcert` with `ssh -A` (forwarding their local `ssh-agent`).
+2. **Authenticate**: `sshcert` authenticates the user against `config.yaml` using their registered SSH public key or scrypt-hashed password.
+3. **Generate & sign**: On success, `sshcert` generates a fresh ephemeral `ssh-ed25519` keypair in memory and signs a user certificate with the CA private key, applying the user's effective `principals`, `extensions`, and `valid_for` lifetime.
+4. **Rotate in `ssh-agent`**: `sshcert` connects back through the forwarded agent channel, removes any existing key whose comment matches `INSTALLATION_ID`, and adds the new ephemeral key and certificate (tagged with `INSTALLATION_ID`).
+5. **Disconnect**: `sshcert` prints the post-auth banner and closes the connection immediately (no shell is spawned).
+6. **Access target hosts**: The user connects to any SSH server configured with `TrustedUserCAKeys`; `sshd` verifies the CA signature, principal, and validity window automatically.
 
-#### `default` Section
+---
 
-This section defines global default values that are applied to all users unless overridden in their individual configuration.
+## Quick Start
 
-- `extensions`: A list of standard SSH certificate extensions to grant by default (e.g., `permit-pty`, `permit-port-forwarding`).
-- `principals`: A list of default principals. Principals are names that the certificate is valid for, often corresponding to system usernames.
-- `valid_for`: The default validity period for the certificate (e.g., `1d` for one day, `8h` for eight hours).
+### 1. Generate CA and Server Host Keys
 
-#### `users` Section
+Create a `keys/` directory and generate two separate `ed25519` keypairs—one for your Certificate Authority (`ca`) and one for the `sshcert` server's own SSH host identity (`hostfile`):
 
-This section is a dictionary where each key is a username. Each user entry can have the following properties:
+```bash
+mkdir -p keys
 
-- `password`: The hashed password for the user. Use the `cli.py` tool to generate this hash.
-- `publickey`: The user's public SSH key for authentication.
-- `principals`: A list of principals specific to this user, overriding the default.
-- `extensions`: A list of extensions specific to this user, overriding the default.
-- `valid_for`: A specific validity period for this user's certificates, overriding the default.
+# Certificate Authority keypair (keep keys/ca strictly private)
+ssh-keygen -t ed25519 -f keys/ca -C "sshcert-ca"
 
-### Example `config.yaml`
+# SSH server host keypair
+ssh-keygen -t ed25519 -f keys/hostfile -N "" -C "sshcert-host"
+
+# Lock down private key permissions
+chmod 600 keys/ca keys/hostfile
+```
+
+> **Note:** Distribute **only** `keys/ca.pub` to target servers. Never copy the `keys/ca` private key off the signing host.
+
+### 2. Configure Target SSH Servers
+
+Copy `keys/ca.pub` to each target host (for example, `/etc/ssh/ca.pub`) and configure `sshd` to trust it:
+
+```bash
+# On each target server:
+sudo install -m 644 ca.pub /etc/ssh/ca.pub
+```
+
+Add the following line to `/etc/ssh/sshd_config` (or a drop-in file under `/etc/ssh/sshd_config.d/sshcert.conf`):
+
+```sshdconfig
+TrustedUserCAKeys /etc/ssh/ca.pub
+```
+
+Validate the configuration and reload `sshd`:
+
+```bash
+sudo sshd -t && sudo systemctl reload sshd
+```
+
+### 3. Configure `config.yaml`
+
+Create a `config.yaml` defining global defaults under `default` and individual accounts under `users` (or let `cli.py` create and manage it for you):
 
 ```yaml
 default:
   extensions:
-  - permit-pty
-  - permit-X11-forwarding
-  - permit-agent-forwarding
-  - permit-port-forwarding
-  - permit-user-rc
-  valid_for: 1d
+    - permit-pty
+    - permit-port-forwarding
+  valid_for: 8h
+
 users:
-  john_doe:
-    password: "<generated-scrypt-password-hash>"
+  alice:
+    publickey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExamplePlaceholderKeyForAlice0000000000000 alice@example.com"
     principals:
-    - john_doe
-    - developer
-    publickey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI<placeholder-public-key> john@example.com"
-  jane_smith:
+      - alice
+      - deploy
+  bob:
+    password: "<generated-by-cli.py>"
+    publickey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExamplePlaceholderKeyForBob000000000000000 bob@example.com"
     principals:
-    - jane_smith
-    - admin
-    publickey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI<placeholder-public-key> jane@example.com"
-    valid_for: 7d
+      - bob
+      - admin
+    extensions:
+      - permit-pty
+      - permit-port-forwarding
+      - permit-agent-forwarding
+    valid_for: 4h
 ```
 
-## CLI Management (`cli.py`)
+Key behaviors:
+- **Default inheritance**: Any user omitting `principals`, `extensions`, or `valid_for` inherits from `default`. If `principals` is empty in both the user entry and `default`, the username itself is used as the sole principal.
+- **Automatic hot-reload**: `sshcert` watches `config.yaml` via `watchfiles` and reloads changes automatically—no server restart required when adding, updating, or removing users.
 
-A command-line interface, `cli.py`, is provided to manage users and inspect the `config.yaml` file.
+### 4. Run `sshcert`
 
-### General Usage
+#### Option A: Run locally with `uv`
 
-The script takes a command (`create`, `update`, `delete`, `show`) followed by its arguments and options:
+Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/):
 
 ```bash
-python cli.py [OPTIONS] COMMAND [ARGS]...
+uv sync --frozen
+uv run python main.py
 ```
 
-You can specify a different configuration file using the `--config-file` option (or the `CONFIG_FILE` environment variable, defaulting to `config.yaml`):
+By default, `sshcert` listens on `0.0.0.0:2222`, reads `config.yaml`, and loads keys from `./keys/ca` and `./keys/hostfile`.
+
+#### Option B: Run with Docker Compose
+
+Prepare your `./keys` directory (containing `ca` and `hostfile`), `./config/config.yaml`, and an optional `.env` file, then start the container:
+
+```yaml
+services:
+  sshcert:
+    container_name: sshcert
+    image: ghcr.io/yonirom/sshcert:latest
+    ports:
+      - "2222:2222"
+    environment:
+      - CONFIG_FILE=/config/config.yaml
+      - CA_PRIVATE_KEY_FILE=/keys/ca
+      - HOST_PRIVATE_KEY_FILE=/keys/hostfile
+    volumes:
+      - ./.env:/app/.env:ro
+      - ./keys:/keys:ro
+      - ./config:/config
+    restart: unless-stopped
+```
 
 ```bash
-python cli.py --config-file /path/to/your/config.yaml create ...
+docker compose up -d
 ```
 
-### Commands
+### 5. Obtain and Verify a Certificate
 
-#### Create a User
-
-To add a new user to the configuration:
+Ensure your local `ssh-agent` is running, then connect with agent forwarding (`-A`):
 
 ```bash
-python cli.py create <username> [OPTIONS]
+ssh -A -p 2222 alice@your-sshcert-host
 ```
 
-**Options:**
-- `--password-stdin`: Read the password from stdin. When stdin is a pipe or file, the password is read non-interactively (trailing newline stripped); when attached to a TTY, an interactive hidden prompt with confirmation is shown.
-- `--password`: Set the user's password directly on the command line *(deprecated)*.
-- `--publickey`: Provide the SSH public key as a string (validated before saving).
-- `--publickey-file`: Path to the file containing the SSH public key (validated before saving).
-- `--principals`: Comma-separated list of principals (whitespace is trimmed and empty entries are ignored).
-- `--extensions`: Comma-separated list of extensions (whitespace is trimmed and empty entries are ignored).
-- `--valid-for`: Certificate validity duration using `asyncssh` duration syntax (e.g., `8h`, `1d`, `7d`). Always include a unit; bare numbers are interpreted as seconds.
+For convenience, add a host alias to `~/.ssh/config` so you only ever forward your agent to the trusted signing server:
 
-> **Security Note:** Avoid passing `--password` directly on the command line, as it can be exposed in shell history and process listings (`ps`). Use `--password-stdin` instead.
+```sshconfig
+Host cert
+    HostName your-sshcert-host
+    Port 2222
+    User alice
+    ForwardAgent yes
+```
+
+Then request or refresh a certificate with:
+
+```bash
+ssh cert
+```
+
+Verify that the certificate is loaded in your local `ssh-agent` and inspect its principals, extensions, and validity window:
+
+```bash
+# List keys and certificates currently in ssh-agent
+ssh-add -L
+
+# Inspect the signed certificate details
+ssh-add -L | grep ssh-ed25519-cert | ssh-keygen -L -f -
+```
+
+You can now SSH directly into any target server that trusts your CA:
+
+```bash
+ssh alice@target-server
+```
+
+---
+
+## Configuration Reference
+
+### Environment Variables / `.env`
+
+Settings are loaded from environment variables or a `.env` file via `pydantic-settings` (environment variable names are case-insensitive).
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `INSTALLATION_ID` | `homenet` | Identifier attached as the key comment in `ssh-agent` and used to evict previously issued certificates from this signer on renewal. |
+| `CONFIG_FILE` | `config.yaml` | Path to the YAML user/defaults configuration file. Created with default values if missing. |
+| `CA_PRIVATE_KEY_FILE` | `./keys/ca` | Path to the CA private key used to sign user certificates. |
+| `HOST_PRIVATE_KEY_FILE` | `./keys/hostfile` | Path to the SSH server host private key. |
+| `LISTEN_ADDRESS` | `0.0.0.0` | IP address the SSH server binds to. |
+| `LISTEN_PORT` | `2222` | TCP port the SSH server listens on (`1`–`65535`). |
+| `PRE_AUTH_BANNER` | *(built-in ASCII banner)* | Banner displayed to clients before authentication. |
+| `POST_AUTH_BANNER` | `Signed SSH key added to your local agent. Bye` | Message printed after the certificate is injected, right before disconnecting. |
+| `SERVER_VERSION` | `SSHCert-v0.1` | SSH server version string advertised during the handshake. |
+
+### `config.yaml` Schema
+
+#### `default` section
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `principals` | `list[str]` | `[]` | Default certificate principals (allowed target Unix usernames). |
+| `extensions` | `list[str]` | `[]` | Default OpenSSH certificate extensions granted to users. |
+| `valid_for` | `str` | `1d` | Default certificate lifetime (e.g., `30m`, `8h`, `1d`, `7d`). |
+
+#### `users.<username>` section
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `password` | `str \| null` | `null` | Scrypt password hash generated by `cli.py`. |
+| `publickey` | `str \| null` | `null` | Authorized OpenSSH public key for authenticating to `sshcert`. |
+| `principals` | `list[str]` | *(inherits `default`)* | User-specific principals overriding `default.principals`. |
+| `extensions` | `list[str]` | *(inherits `default`)* | User-specific extensions overriding `default.extensions`. |
+| `valid_for` | `str` | *(inherits `default`)* | User-specific certificate lifetime overriding `default.valid_for`. |
+
+### Supported OpenSSH Certificate Extensions
+
+OpenSSH defines the following standard user certificate extensions:
+
+| Extension | Effect |
+| --- | --- |
+| `permit-pty` | Allows interactive terminal (PTY) allocation for shell sessions. |
+| `permit-port-forwarding` | Allows local/remote TCP port forwarding (`-L`, `-R`, `-D`). |
+| `permit-agent-forwarding` | Allows SSH agent forwarding (`-A`) on target hosts. |
+| `permit-X11-forwarding` | Allows X11 GUI forwarding (`-X`, `-Y`). |
+| `permit-user-rc` | Allows execution of `~/.ssh/rc` on login. |
+
+---
+
+## Admin CLI Reference (`cli.py`)
+
+`cli.py` manages users in `config.yaml` safely—validating public keys, hashing passwords with `scrypt`, and writing updates atomically so the running server hot-reloads cleanly.
+
+```bash
+uv run python cli.py [--config-file PATH] COMMAND [ARGS]...
+```
+
+The config path defaults to `config.yaml` and can also be set via the `CONFIG_FILE` environment variable.
+
+### `create` — Add a User
+
+```bash
+uv run python cli.py create <username> [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--password-stdin` | Read password from stdin. Prompts interactively with hidden input & confirmation on a TTY, or reads from a pipe non-interactively. |
+| `--password TEXT` | *(Deprecated)* Pass password directly on the command line. |
+| `--publickey TEXT` | SSH public key string (validated before saving). |
+| `--publickey-file PATH` | Path to a `.pub` file containing the user's SSH public key (validated before saving). |
+| `--principals TEXT` | Comma-separated list of principals (whitespace trimmed, empty entries ignored). |
+| `--extensions TEXT` | Comma-separated list of extensions (whitespace trimmed, empty entries ignored). |
+| `--valid-for TEXT` | Certificate validity duration (e.g., `30m`, `8h`, `1d`, `7d`). |
+
+> **Security warning — `--password-stdin` vs `--password`:** Avoid `--password` on the command line, as plaintext passwords are exposed in shell history and process listings (`ps`). Always prefer `--password-stdin`.
+
+> **Duration syntax (`--valid-for`):** Uses `asyncssh` duration units such as `30m`, `8h`, `1d`, `7d`. **Always include a unit**—bare numbers (like `8`) are interpreted as **seconds**, not hours or days.
 
 **Examples:**
+
 ```bash
-# Create a user interactively prompting for a password and loading a public key from a file
-python cli.py create new_user --password-stdin --publickey-file ~/.ssh/id_ed25519.pub --principals new_user,dev --valid-for 8h
+# Create a user with an interactive hidden password prompt and a public key file
+uv run python cli.py create alice \
+  --password-stdin \
+  --publickey-file ~/.ssh/id_ed25519.pub \
+  --principals alice,deploy \
+  --extensions permit-pty,permit-port-forwarding \
+  --valid-for 8h
 
 # Create a user non-interactively by piping a password via stdin
-printf '%s\n' "$USER_PASSWORD" | python cli.py create another_user --password-stdin --valid-for 1d
+printf '%s\n' "$USER_PASSWORD" | uv run python cli.py create ci_bot \
+  --password-stdin \
+  --principals deploy \
+  --valid-for 30m
 ```
 
-#### Update a User
+### `update` — Modify an Existing User
 
-To modify an existing user's details:
+Accepts the same options as `create`. Any option provided replaces that field on the user; omitted options are left unchanged.
 
 ```bash
-python cli.py update <username> [OPTIONS]
+# Update principals and shorten certificate lifetime
+uv run python cli.py update alice --principals alice,deploy,ops --valid-for 4h
+
+# Rotate a user's password interactively
+uv run python cli.py update alice --password-stdin
+
+# Replace a user's public key from a file
+uv run python cli.py update alice --publickey-file ./alice_new.pub
 ```
 
-The options are the same as the `create` command. Any option provided will overwrite the existing value for that user.
+### `delete` — Remove a User or Clear Specific Fields
 
-**Examples:**
-```bash
-# Update the principals and validity duration for user 'new_user'
-python cli.py update new_user --principals new_user,dev,sudo --valid-for 12h
+Without field flags, `delete` removes the entire user (prompting for confirmation unless `-y` / `--yes` is given). With one or more field flags, it clears only those fields on the user so overrides revert to `default`.
 
-# Rotate a user's password via stdin
-python cli.py update new_user --password-stdin
-```
-
-#### Delete a User or Specific User Fields
-
-To remove an entire user from the configuration (prompts for confirmation unless `-y` / `--yes` is provided):
-
-```bash
-python cli.py delete <username> [--yes|-y]
-```
-
-To clear only specific fields on a user without deleting the user entry, pass one or more field flags:
-- `--password`: Remove the user's password.
-- `--publickey`: Remove the user's public key.
-- `--principals`: Clear the user's principals override (reverts to `default`).
-- `--extensions`: Clear the user's extensions override (reverts to `default`).
-- `--valid-for`: Clear the user's validity duration override (reverts to `default`).
-
-**Examples:**
 ```bash
 # Delete an entire user (interactive confirmation)
-python cli.py delete another_user
+uv run python cli.py delete ci_bot
 
-# Delete an entire user without prompting
-python cli.py delete another_user --yes
+# Delete an entire user without confirmation
+uv run python cli.py delete ci_bot --yes
 
-# Clear only the password and extensions override for 'new_user'
-python cli.py delete new_user --password --extensions
+# Clear only specific fields (password, publickey, principals, extensions, valid-for)
+uv run python cli.py delete alice --password --extensions --valid-for
 ```
 
-#### Show Configuration
+### `show` — Inspect Configuration
 
-Inspect the configuration using the `show` command group. Password hashes are always redacted as `<redacted>` in `show` output.
+Displays configuration as YAML. Stored password hashes are always redacted as `<redacted>`.
 
-- `show all`: Display the entire configuration (defaults and all users).
-- `show defaults`: Display the `default` section.
-- `show user <username>`: Display the effective configuration (merged with defaults) for a specific user.
-
-**Examples:**
 ```bash
-python cli.py show all
-python cli.py show defaults
-python cli.py show user new_user
+# Show defaults and all users
+uv run python cli.py show all
+
+# Show only the default section
+uv run python cli.py show defaults
+
+# Show the effective configuration for a user (merged with defaults)
+uv run python cli.py show user alice
 ```
+
+---
+
+## Security Best Practices
+
+- **Protect the CA private key**: Anyone with `keys/ca` can mint certificates for any principal on every server trusting `ca.pub`. Keep `keys/ca` on a hardened host with `chmod 600`, mount it read-only (`:ro`) in Docker, and restrict host access.
+- **Keep certificate lifetimes short**: OpenSSH user certificates are stateless—removing a user from `config.yaml` prevents *new* certificates from being issued, but existing certificates remain valid until they expire (unless revoked via an OpenSSH KRL). Prefer lifetimes like `4h`–`12h` for interactive users and `15m`–`1h` for automation.
+- **Apply least-privilege extensions**: Only grant extensions a user actually needs. Most interactive users only need `permit-pty` (and optionally `permit-port-forwarding`). Avoid granting `permit-agent-forwarding`, `permit-X11-forwarding`, or `permit-user-rc` unless required.
+- **Scope agent forwarding tightly**: `ssh -A` grants the remote server access to your local `ssh-agent` for the duration of the connection. Only enable `ForwardAgent yes` on the dedicated `~/.ssh/config` host block for your trusted `sshcert` server—never globally (`Host *`).
+- **Prefer public-key authentication**: Use SSH public keys (or hardware-backed keys such as FIDO2/YubiKey) to authenticate to `sshcert` rather than passwords whenever possible, and keep `config.yaml` readable only by the service user (`chmod 600 config.yaml`).
+
+---
+
+## Development & Testing
+
+Install dependencies with [`uv`](https://docs.astral.sh/uv/):
+
+```bash
+uv sync --frozen
+```
+
+Run the `unittest` test suite:
+
+```bash
+uv run python -m unittest discover -v -p "test_*.py"
+```
+
+---
+
+## License
+
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
