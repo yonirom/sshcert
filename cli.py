@@ -1,23 +1,26 @@
 import sys
-import asyncssh
+
 import click
 import yaml
-from pydantic import ValidationError
-from config import AppConfig, UserConfig
 
-
-def _parse_csv(value: str) -> list[str]:
-    """Split a comma-separated string, stripping whitespace and dropping empty tokens."""
-    return [item.strip() for item in value.split(",") if item.strip()]
+from manager import (
+    UNSET,
+    ConfigLoadError,
+    ConfigManager,
+    ConfigManagerError,
+    parse_csv_values,
+    serialize_user,
+)
 
 
 def _resolve_password(
     ctx: click.Context, password: str | None, password_stdin: bool
 ) -> str | None:
-    """Resolve and validate password from --password or --password-stdin."""
+    """Resolve CLI password input from --password or --password-stdin."""
     if password is not None and password_stdin:
         click.echo(
-            "Error: --password and --password-stdin are mutually exclusive.", err=True
+            "Error: --password and --password-stdin are mutually exclusive.",
+            err=True,
         )
         ctx.exit(1)
 
@@ -47,23 +50,25 @@ def _resolve_password(
     return None
 
 
-def _resolve_publickey(
+def _resolve_publickey_input(
     ctx: click.Context, publickey: str | None, publickey_file: str | None
 ) -> str | None:
-    """Resolve and validate an SSH public key from --publickey or --publickey-file."""
+    """Resolve raw public key text from --publickey or --publickey-file."""
     if publickey is not None and publickey_file is not None:
         click.echo(
-            "Error: --publickey and --publickey-file are mutually exclusive.", err=True
+            "Error: --publickey and --publickey-file are mutually exclusive.",
+            err=True,
         )
         ctx.exit(1)
 
     if publickey_file is not None:
         try:
-            with open(publickey_file, "r") as f:
-                publickey = f.read().strip()
+            with open(publickey_file, "r", encoding="utf-8") as f:
+                return f.read().strip()
         except FileNotFoundError:
             click.echo(
-                f"Error: Public key file not found at '{publickey_file}'.", err=True
+                f"Error: Public key file not found at '{publickey_file}'.",
+                err=True,
             )
             ctx.exit(1)
         except OSError as e:
@@ -73,16 +78,7 @@ def _resolve_publickey(
             )
             ctx.exit(1)
 
-    if publickey is not None:
-        publickey = publickey.strip()
-        try:
-            asyncssh.import_public_key(publickey)
-        except (asyncssh.KeyImportError, ValueError) as e:
-            click.echo(f"Error: Invalid public key: {e}", err=True)
-            ctx.exit(1)
-        return publickey
-
-    return None
+    return publickey
 
 
 @click.group()
@@ -96,33 +92,28 @@ def _resolve_publickey(
 @click.pass_context
 def cli(ctx, config_file):
     """A CLI to manage the sshcertsigner configuration."""
+    manager = ConfigManager(config_file)
     try:
-        config = AppConfig.load_config(config_file)
-    except FileNotFoundError:
-        config = AppConfig()  # Create a new config if the file doesn't exist
-    except (
-        yaml.YAMLError,
-        ValidationError,
-        ValueError,
-        TypeError,
-        AttributeError,
-    ) as e:
-        click.echo(
-            f"Error: Failed to load configuration from '{config_file}': {e}", err=True
-        )
+        manager.load()
+    except ConfigLoadError as e:
+        click.echo(f"Error: {e}", err=True)
         ctx.exit(1)
-    ctx.obj = {"CONFIG_FILE": config_file, "CONFIG": config}
+    ctx.obj = {"MANAGER": manager}
 
 
 @cli.command()
 @click.argument("username")
-@click.option("--password", help="User password (deprecated; use --password-stdin).")
+@click.option(
+    "--password", help="User password (deprecated; use --password-stdin)."
+)
 @click.option("--password-stdin", is_flag=True, help="Read password from stdin.")
 @click.option("--publickey", help="User public key.")
 @click.option("--publickey-file", help="File to read user public key from.")
 @click.option("--principals", help="Comma-separated list of principals.")
 @click.option("--extensions", help="Comma-separated list of extensions.")
-@click.option("--valid-for", type=str, help="Validity duration (e.g., 8h, 1d, 7d).")
+@click.option(
+    "--valid-for", type=str, help="Validity duration (e.g., 8h, 1d, 7d)."
+)
 @click.pass_context
 def create(
     ctx,
@@ -136,42 +127,34 @@ def create(
     valid_for,
 ):
     """Create a new user entry."""
-    config: AppConfig = ctx.obj["CONFIG"]
-    config_file = ctx.obj["CONFIG_FILE"]
-
-    if config.get_user_config(username):
-        click.echo(f"Error: User '{username}' already exists.", err=True)
-        ctx.exit(1)
+    manager: ConfigManager = ctx.obj["MANAGER"]
 
     resolved_password = _resolve_password(ctx, password, password_stdin)
-    resolved_publickey = _resolve_publickey(ctx, publickey, publickey_file)
-
-    user_data = {"username": username}
-    if resolved_publickey is not None:
-        user_data["publickey"] = resolved_publickey
-    if principals is not None:
-        user_data["principals"] = _parse_csv(principals)
-    if extensions is not None:
-        user_data["extensions"] = _parse_csv(extensions)
-    if valid_for is not None:
-        user_data["valid_for"] = valid_for
+    resolved_publickey = _resolve_publickey_input(
+        ctx, publickey, publickey_file
+    )
 
     try:
-        new_user = UserConfig(**user_data)
-    except (ValidationError, ValueError) as e:
-        click.echo(f"Error: Invalid user configuration: {e}", err=True)
+        manager.create_user(
+            username,
+            password=resolved_password,
+            publickey=resolved_publickey,
+            principals=parse_csv_values(principals)
+            if principals is not None
+            else None,
+            extensions=parse_csv_values(extensions)
+            if extensions is not None
+            else None,
+            valid_for=valid_for,
+        )
+    except ConfigManagerError as e:
+        click.echo(f"Error: {e}", err=True)
         ctx.exit(1)
-
-    if resolved_password is not None:
-        new_user.password = new_user.password_hash(resolved_password)
-
-    config.users[username] = new_user
-    try:
-        config.save_to_yaml(config_file)
-        click.echo(f"User '{username}' created successfully.")
     except Exception as e:
         click.echo(f"Error saving configuration: {e}", err=True)
         ctx.exit(1)
+
+    click.echo(f"User '{username}' created successfully.")
 
 
 @cli.command()
@@ -200,40 +183,47 @@ def update(
     valid_for,
 ):
     """Update an existing user entry."""
-    config: AppConfig = ctx.obj["CONFIG"]
-    config_file = ctx.obj["CONFIG_FILE"]
-
-    user = config.get_user_config(username)
-    if not user:
-        click.echo(f"Error: User '{username}' not found.", err=True)
-        ctx.exit(1)
+    manager: ConfigManager = ctx.obj["MANAGER"]
 
     resolved_password = _resolve_password(ctx, password, password_stdin)
-    resolved_publickey = _resolve_publickey(ctx, publickey, publickey_file)
-
-    if resolved_password is not None:
-        user.password = user.password_hash(resolved_password)
-    if resolved_publickey is not None:
-        user.publickey = resolved_publickey
-    if principals is not None:
-        user.principals = _parse_csv(principals)
-    if extensions is not None:
-        user.extensions = _parse_csv(extensions)
-    if valid_for is not None:
-        user.valid_for = valid_for
+    resolved_publickey = _resolve_publickey_input(
+        ctx, publickey, publickey_file
+    )
 
     try:
-        config.save_to_yaml(config_file)
-        click.echo(f"User '{username}' updated successfully.")
+        manager.update_user(
+            username,
+            password=resolved_password
+            if resolved_password is not None
+            else UNSET,
+            publickey=resolved_publickey
+            if resolved_publickey is not None
+            else UNSET,
+            principals=parse_csv_values(principals)
+            if principals is not None
+            else UNSET,
+            extensions=parse_csv_values(extensions)
+            if extensions is not None
+            else UNSET,
+            valid_for=valid_for if valid_for is not None else UNSET,
+        )
+    except ConfigManagerError as e:
+        click.echo(f"Error: {e}", err=True)
+        ctx.exit(1)
     except Exception as e:
         click.echo(f"Error saving configuration: {e}", err=True)
         ctx.exit(1)
+
+    click.echo(f"User '{username}' updated successfully.")
 
 
 @cli.command()
 @click.argument("username")
 @click.option(
-    "--password", "delete_password", is_flag=True, help="Delete password for the user."
+    "--password",
+    "delete_password",
+    is_flag=True,
+    help="Delete password for the user.",
 )
 @click.option(
     "--publickey",
@@ -277,12 +267,12 @@ def delete(
     yes,
 ):
     """Delete a user entry or specific user keys."""
-    config: AppConfig = ctx.obj["CONFIG"]
-    config_file = ctx.obj["CONFIG_FILE"]
+    manager: ConfigManager = ctx.obj["MANAGER"]
 
-    user = config.get_user_config(username)
-    if not user:
-        click.echo(f"Error: User '{username}' not found.", err=True)
+    try:
+        manager.get_user(username, include_defaults=False)
+    except ConfigManagerError as e:
+        click.echo(f"Error: {e}", err=True)
         ctx.exit(1)
 
     keys_to_delete = any(
@@ -298,39 +288,47 @@ def delete(
     if not keys_to_delete:
         if not yes:
             click.confirm(
-                f"Are you sure you want to delete user '{username}'?", abort=True
+                f"Are you sure you want to delete user '{username}'?",
+                abort=True,
             )
-        del config.users[username]
         try:
-            config.save_to_yaml(config_file)
-            click.echo(f"User '{username}' deleted successfully.")
+            manager.delete_user(username)
+        except ConfigManagerError as e:
+            click.echo(f"Error: {e}", err=True)
+            ctx.exit(1)
         except Exception as e:
             click.echo(f"Error saving configuration: {e}", err=True)
             ctx.exit(1)
+        click.echo(f"User '{username}' deleted successfully.")
         return
 
-    if delete_password:
-        user.password = None
-        click.echo(f"Password for user '{username}' deleted.")
-    if delete_publickey:
-        user.publickey = None
-        click.echo(f"Public key for user '{username}' deleted.")
-    if delete_principals:
-        user.principals = None
-        click.echo(f"Principals for user '{username}' cleared.")
-    if delete_extensions:
-        user.extensions = None
-        click.echo(f"Extensions for user '{username}' cleared.")
-    if delete_valid_for:
-        user.valid_for = None
-        click.echo(f"Validity duration for user '{username}' cleared.")
-
     try:
-        config.save_to_yaml(config_file)
-        click.echo(f"User '{username}' updated successfully.")
+        manager.clear_user_fields(
+            username,
+            clear_password=delete_password,
+            clear_publickey=delete_publickey,
+            clear_principals=delete_principals,
+            clear_extensions=delete_extensions,
+            clear_valid_for=delete_valid_for,
+        )
+    except ConfigManagerError as e:
+        click.echo(f"Error: {e}", err=True)
+        ctx.exit(1)
     except Exception as e:
         click.echo(f"Error saving configuration: {e}", err=True)
         ctx.exit(1)
+
+    if delete_password:
+        click.echo(f"Password for user '{username}' deleted.")
+    if delete_publickey:
+        click.echo(f"Public key for user '{username}' deleted.")
+    if delete_principals:
+        click.echo(f"Principals for user '{username}' cleared.")
+    if delete_extensions:
+        click.echo(f"Extensions for user '{username}' cleared.")
+    if delete_valid_for:
+        click.echo(f"Validity duration for user '{username}' cleared.")
+    click.echo(f"User '{username}' updated successfully.")
 
 
 @cli.group()
@@ -343,11 +341,12 @@ def show():
 @click.pass_context
 def show_all(ctx):
     """Show the entire configuration."""
-    config: AppConfig = ctx.obj["CONFIG"]
-    data = config.to_dict()
-    for user_dict in data.get("users", {}).values():
-        if user_dict.get("password") is not None:
-            user_dict["password"] = "<redacted>"
+    manager: ConfigManager = ctx.obj["MANAGER"]
+    try:
+        data = manager.export_config(redact_passwords=True)
+    except ConfigManagerError as e:
+        click.echo(f"Error: {e}", err=True)
+        ctx.exit(1)
     click.echo(yaml.dump(data, default_flow_style=False))
 
 
@@ -355,8 +354,12 @@ def show_all(ctx):
 @click.pass_context
 def show_defaults(ctx):
     """Show the default configuration."""
-    config: AppConfig = ctx.obj["CONFIG"]
-    defaults = config.default.model_dump(exclude_none=True)
+    manager: ConfigManager = ctx.obj["MANAGER"]
+    try:
+        defaults = manager.get_defaults().model_dump(exclude_none=True)
+    except ConfigManagerError as e:
+        click.echo(f"Error: {e}", err=True)
+        ctx.exit(1)
     if defaults:
         click.echo(yaml.dump({"default": defaults}, default_flow_style=False))
     else:
@@ -368,14 +371,13 @@ def show_defaults(ctx):
 @click.pass_context
 def show_user(ctx, username):
     """Show configuration for a specific user."""
-    config: AppConfig = ctx.obj["CONFIG"]
-    user_config = config.get_user_full_config(username)
-    if not user_config:
-        click.echo(f"Error: User '{username}' not found.", err=True)
+    manager: ConfigManager = ctx.obj["MANAGER"]
+    try:
+        user_config = manager.get_user(username, include_defaults=True)
+    except ConfigManagerError as e:
+        click.echo(f"Error: {e}", err=True)
         ctx.exit(1)
-    user_dict = user_config.model_dump(exclude={"username"}, exclude_none=True)
-    if user_dict.get("password") is not None:
-        user_dict["password"] = "<redacted>"
+    user_dict = serialize_user(user_config, redact_password=True)
     click.echo(yaml.dump({username: user_dict}, default_flow_style=False))
 
 
