@@ -27,7 +27,11 @@ SETTINGS = Settings()
 
 
 def _get_log_level() -> int:
-    level_value = getattr(SETTINGS, "log_level", None) or os.getenv("LOG_LEVEL", "INFO")
+    env_val = os.getenv("LOG_LEVEL")
+    if env_val is not None and env_val.strip():
+        level_value = env_val.strip()
+    else:
+        level_value = getattr(SETTINGS, "log_level", None) or "INFO"
     level_name = str(level_value).upper()
     return logging.getLevelNamesMapping().get(level_name, logging.INFO)
 
@@ -67,19 +71,17 @@ _ca_key_cache: Optional[Tuple[Path, int, SSHKey]] = None
 
 
 def _get_allow_password_auth() -> bool:
-    setting_val = getattr(SETTINGS, "allow_password_auth", None)
-    if setting_val is not None:
-        return bool(setting_val)
     env_val = os.getenv("ALLOW_PASSWORD_AUTH")
-    if env_val is None:
-        return True
-    return env_val.strip().lower() in {"1", "true", "yes", "on"}
+    if env_val is not None and env_val.strip():
+        return env_val.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(getattr(SETTINGS, "allow_password_auth", True))
 
 
 def _get_ca_private_key_passphrase() -> Optional[str]:
+    env_val = os.getenv("CA_PRIVATE_KEY_PASSPHRASE")
+    if env_val is not None and env_val != "":
+        return env_val
     passphrase = getattr(SETTINGS, "ca_private_key_passphrase", None)
-    if passphrase is None:
-        passphrase = os.getenv("CA_PRIVATE_KEY_PASSPHRASE")
     if passphrase is None:
         return None
     if hasattr(passphrase, "get_secret_value"):
@@ -88,17 +90,18 @@ def _get_ca_private_key_passphrase() -> Optional[str]:
 
 
 def _get_max_connections() -> int:
-    setting_val = getattr(SETTINGS, "max_connections", None)
-    if setting_val is not None:
-        return max(1, int(setting_val))
     env_val = os.getenv("MAX_CONNECTIONS")
-    if env_val is not None:
+    if env_val is not None and env_val.strip():
         try:
-            return max(1, int(env_val))
+            return max(1, int(env_val.strip()))
         except ValueError:
             logger.warning(
                 "Invalid MAX_CONNECTIONS value %r; defaulting to 100", env_val
             )
+            return 100
+    setting_val = getattr(SETTINGS, "max_connections", None)
+    if setting_val is not None:
+        return max(1, int(setting_val))
     return 100
 
 
