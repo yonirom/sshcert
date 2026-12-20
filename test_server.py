@@ -109,13 +109,17 @@ class TestSignCertificate(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     server_main.parse_valid_for_seconds(bad_val)
 
-        user = config_module.UserConfig(username="eve", valid_for="invalid")
+        user = config_module.UserConfig.model_construct(
+            username="eve", valid_for="invalid"
+        )
         with self.assertRaises(ValueError):
             server_main.sign_certificate(user, ca_key=self.ca_key)
 
     def test_ca_key_caching_and_passphrase(self) -> None:
         encrypted_path = Path(self.tempdir.name) / "ca_encrypted"
-        self.ca_key.write_private_key(encrypted_path, passphrase="secret-passphrase")
+        self.ca_key.write_private_key(
+            encrypted_path, format_name="pkcs8-pem", passphrase="secret-passphrase"
+        )
         os.chmod(encrypted_path, 0o600)
 
         with mock.patch.dict(
@@ -354,7 +358,7 @@ class TestSSHServerEndToEnd(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_user_rejected(self) -> None:
         with self.assertRaises(asyncssh.PermissionDenied):
-            await asyncssh.connect(
+            async with asyncssh.connect(
                 "127.0.0.1",
                 port=self.port,
                 username="nonexistent",
@@ -362,12 +366,13 @@ class TestSSHServerEndToEnd(unittest.IsolatedAsyncioTestCase):
                 known_hosts=None,
                 client_keys=None,
                 agent_path=None,
-            )
+            ):
+                pass
 
     async def test_disable_password_auth_via_env(self) -> None:
         with mock.patch.dict(os.environ, {"ALLOW_PASSWORD_AUTH": "false"}):
             with self.assertRaises(asyncssh.PermissionDenied):
-                await asyncssh.connect(
+                async with asyncssh.connect(
                     "127.0.0.1",
                     port=self.port,
                     username="alice",
@@ -375,12 +380,13 @@ class TestSSHServerEndToEnd(unittest.IsolatedAsyncioTestCase):
                     known_hosts=None,
                     client_keys=None,
                     agent_path=None,
-                )
+                ):
+                    pass
 
     async def test_rate_limiting_blocks_after_repeated_failures(self) -> None:
         for _ in range(3):
             with self.assertRaises(asyncssh.PermissionDenied):
-                await asyncssh.connect(
+                async with asyncssh.connect(
                     "127.0.0.1",
                     port=self.port,
                     username="alice",
@@ -388,12 +394,13 @@ class TestSSHServerEndToEnd(unittest.IsolatedAsyncioTestCase):
                     known_hosts=None,
                     client_keys=None,
                     agent_path=None,
-                )
+                ):
+                    pass
 
         self.assertTrue(self.rate_limiter.is_blocked("127.0.0.1"))
         # Next connection is immediately closed / rejected even with valid password
         with self.assertRaises((asyncssh.ConnectionLost, asyncssh.DisconnectError, asyncssh.PermissionDenied, OSError)):
-            await asyncssh.connect(
+            async with asyncssh.connect(
                 "127.0.0.1",
                 port=self.port,
                 username="alice",
@@ -401,7 +408,8 @@ class TestSSHServerEndToEnd(unittest.IsolatedAsyncioTestCase):
                 known_hosts=None,
                 client_keys=None,
                 agent_path=None,
-            )
+            ):
+                pass
 
     async def test_hot_reload_recovers_on_invalid_yaml(self) -> None:
         with mock.patch.object(server_main.SETTINGS, "config_file", self.config_path):
