@@ -26,8 +26,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM debian:bookworm-slim
 
 # Create a dedicated non-root user and group
-RUN groupadd --gid 10001 app \
-    && useradd --uid 10001 --gid app --no-create-home --home-dir /app --shell /usr/sbin/nologin app
+#RUN groupadd --gid 10001 app \
+#    && useradd --uid 10001 --gid app --no-create-home --home-dir /app --shell /usr/sbin/nologin app
 
 # Copy the Python version
 COPY --from=builder --chown=app:app /python /python
@@ -40,7 +40,7 @@ WORKDIR /app
 # Place executables in the environment at the front of the path
 ENV PATH="/app/.venv/bin:$PATH"
 
-USER app
+# USER app
 
 EXPOSE 2222
 
