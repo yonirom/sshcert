@@ -12,11 +12,13 @@ dependencies = [
     "watchfiles>=1.1.0",
     "pydantic-settings>=2.11.0",
     "pydantic>=2.12.5",
+    "flask>=3.1.0",
 ]
 
 [project.scripts]
 sshcert = "main:main"
 sshcert-cli = "cli:cli"
+sshcert-web = "web:main"
 
 [dependency-groups]
 dev = [
