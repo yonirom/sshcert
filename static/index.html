@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>sshcert configuration</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+    h1, h2, h3 { margin-top: 1.5rem; }
+    section, .card { border: 1px solid #ddd; border-radius: 6px; padding: 1rem; margin-bottom: 1rem; }
+    label { display: block; margin-top: 0.6rem; font-weight: 600; font-size: 0.9rem; }
+    label.inline { display: inline-block; font-weight: 400; margin: 0.25rem 0.75rem 0.25rem 0; }
+    input[type=text], input[type=password], textarea { width: 100%; box-sizing: border-box; padding: 0.4rem; margin-top: 0.2rem; font-family: monospace; }
+    textarea { min-height: 3.5rem; }
+    button { margin-top: 0.8rem; padding: 0.45rem 0.9rem; cursor: pointer; }
+    button.danger { background: #b00020; color: #fff; border: 0; border-radius: 4px; }
+    .banner { padding: 0.6rem 0.8rem; border-radius: 4px; margin-bottom: 0.75rem; display: none; }
+    .banner.success { display: block; background: #e6f4ea; border: 1px solid #81c995; }
+    .banner.error { display: block; background: #fce8e6; border: 1px solid #f28b82; }
+    .muted { color: #666; font-size: 0.85rem; font-weight: 400; }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; }
+    fieldset { border: 1px solid #eee; margin-top: 0.6rem; padding: 0.5rem 0.75rem; }
+    legend { font-weight: 600; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <h1>sshcert configuration</h1>
+  <p class="muted">Config file: <code id="config-path">...</code></p>
+  <div id="status-banner" class="banner" role="status" aria-live="polite"></div>
+
+  <section>
+    <h2>Defaults</h2>
+    <form id="defaults-form">
+      <label>Principals <span class="muted">(comma-separated)</span>
+        <input type="text" id="default-principals" name="principals">
+      </label>
+      <fieldset>
+        <legend>Extensions</legend>
+        <div id="default-extensions"></div>
+      </fieldset>
+      <label>Valid for <span class="muted">(e.g. 1d, 12h, 30m)</span>
+        <input type="text" id="default-valid-for" name="valid_for" required>
+      </label>
+      <button type="submit">Save Defaults</button>
+    </form>
+  </section>
+
+  <section>
+    <h2>Create User</h2>
+    <form id="create-user-form">
+      <label>Username
+        <input type="text" name="username" required>
+      </label>
+      <label>Password <span class="muted">(optional)</span>
+        <input type="password" name="password" autocomplete="new-password">
+      </label>
+      <label>Public key <span class="muted">(optional)</span>
+        <textarea name="publickey"></textarea>
+      </label>
+      <label>Principals <span class="muted">(optional, comma-separated; blank inherits default)</span>
+        <input type="text" name="principals">
+      </label>
+      <fieldset>
+        <legend>Extensions</legend>
+        <label class="inline">
+          <input type="radio" name="extensions_mode" value="inherit" checked> Inherit default
+        </label>
+        <label class="inline">
+          <input type="radio" name="extensions_mode" value="custom"> Explicit list (leave all unchecked for none)
+        </label>
+        <div id="create-user-extensions"></div>
+      </fieldset>
+      <label>Valid for <span class="muted">(optional; blank inherits default)</span>
+        <input type="text" name="valid_for">
+      </label>
+      <button type="submit">Create User</button>
+    </form>
+  </section>
+
+  <h2>Users (<span id="user-count">0</span>)</h2>
+  <div id="users-list"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
